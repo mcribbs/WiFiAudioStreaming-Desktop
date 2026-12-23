@@ -82,7 +82,7 @@ target_compile_options(audio_engine PRIVATE
 
 # ── Link per OS ───────────────────────────────────────────────────────────────
 if(WIN32)
-    target_link_libraries(audio_engine PRIVATE Ole32 Mmdevapi ksuser)
+    target_link_libraries(audio_engine PRIVATE ole32 mmdevapi ksuser powrprof)
 
     set_target_properties(audio_engine PROPERTIES
         PREFIX ""
