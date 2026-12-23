@@ -30,7 +30,9 @@ class AudioEngine(
     var lastError: String = ""
         private set
 
-    private var started = false
+    @Volatile private var started = false
+    private val isWindows = System.getProperty("os.name").startsWith("Windows")
+    @Volatile private var windows: WindowsCapture? = null
 
     private val numSamplesPerRead = bufferFrames * 2
     private val readBufShort      = ShortArray(numSamplesPerRead)
@@ -119,7 +121,7 @@ class AudioEngine(
         fun getLoadError(): String? = loadError
     }
 
-    fun start(): Boolean {
+    @Synchronized fun start(): Boolean {
         if (!libraryLoaded) {
             lastError = loadError ?: "Native library not loaded. Call AudioEngine.loadLibrary() first."
             return false
@@ -127,29 +129,50 @@ class AudioEngine(
         if (started) return true
 
         nativeSetDebug(AppDebug.enabled)
-        val ok = nativeStart(sampleRate, channels, bufferFrames, muteRender)
+        val capture = if (isWindows) {
+            WindowsCapture(
+                open = { nativeStart(sampleRate, channels, bufferFrames, muteRender) },
+                read = { nativeRead(readBufShort, numSamplesPerRead) },
+                close = { nativeStop() },
+                error = { nativeGetError() }
+            )
+        } else null
+        val ok = capture?.start() ?: nativeStart(sampleRate, channels, bufferFrames, muteRender)
         if (!ok) {
-            lastError = nativeGetError().ifEmpty { "Unknown error in nativeStart" }
+            lastError = capture?.failure ?: nativeGetError().ifEmpty { "Unknown error in nativeStart" }
             return false
         }
+        windows = capture
         started = true
         lastError = ""
         return true
     }
 
-    fun stop() {
+    @Synchronized fun stop() {
         if (!started) return
         started = false
-        if (libraryLoaded) nativeStop()
+        val capture = windows
+        windows = null
+        if (capture != null) capture.stop() else if (libraryLoaded) nativeStop()
     }
 
     suspend fun readFrame(): ShortArray? = withContext(Dispatchers.IO) {
+        val capture = windows
         if (!started) {
             lastError = "AudioEngine not started"
             return@withContext null
         }
 
-        val written = nativeRead(readBufShort, numSamplesPerRead)
+        val written = if (isWindows) {
+            if (capture == null) return@withContext null
+            try {
+                capture.next() ?: return@withContext null
+            } catch (e: CaptureFailed) {
+                lastError = e.message.orEmpty()
+                stop()
+                throw e // Main's server error path reports failure and closes the socket
+            }
+        } else nativeRead(readBufShort, numSamplesPerRead)
 
         if (written < 0) {
             lastError = nativeGetError().ifEmpty { "Error in nativeRead" }

@@ -729,7 +729,7 @@ private suspend fun runCliServer(rawArgs: CliArgs, settings: AllSettings) {
         // Senza --persist il server e' una sessione sola: quando il client se ne
         // va il processo ha finito. Con --persist il loop unicast resta in ascolto,
         // quindi qui non c'e' niente da chiudere.
-        if (key.contains("disconnect") && !persist) {
+        if (key == "error_capture_failed" || (key.contains("disconnect") && !persist)) {
             if (!done.isCompleted) done.complete(Unit)
         }
     }

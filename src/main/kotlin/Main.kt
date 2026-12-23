@@ -2435,7 +2435,7 @@ object NetworkHandler_v1 {
         snapcastManager?.submitPcm(pcmBytes.copyOf())
     }
 
-    private suspend fun processEngineFrame(
+    internal suspend fun processEngineFrame(
         samples: ShortArray,
         chunkArray: ShortArray,
         byteBuffer: java.nio.ByteBuffer,
@@ -3199,7 +3199,7 @@ object NetworkHandler_v1 {
                 if (t !is CancellationException) {
                     println("=== CRITICAL SERVER ERROR ===")
                     t.printStackTrace()
-                    onStatusUpdate("Error: %s", arrayOf(t.message ?: t.toString()))
+                    onStatusUpdate(if (t is CaptureFailed) "error_capture_failed" else "Error: %s", arrayOf(t.message ?: t.toString()))
                 }
             } finally {
                 stopAnnouncingPresence()
@@ -5256,7 +5256,11 @@ fun startGuiApplication(cliArgs: CliArgs) = application {
                             snapcastConfig = appSettings.toSnapcastConfig(),
                             onAudioFrame = vizSink
                         ) { key, args ->
-                            if (key == "error_virtual_driver_missing") {
+                            if (key == "error_capture_failed") {
+                                isStreaming = false
+                                connectionStatus = Strings.get(key, *args)
+                                NetworkHandler_v1.requestStopCurrentStream()
+                            } else if (key == "error_virtual_driver_missing") {
                                 isStreaming = false
                                 virtualDriverStatus = NetworkHandler_v1.checkVirtualDriverStatus(appSettings.useNativeEngine)
                                 connectionStatus = Strings.get("status_inactive")
@@ -5340,7 +5344,11 @@ fun startGuiApplication(cliArgs: CliArgs) = application {
                                 ).toSnapcastConfig(),
                                 onAudioFrame = vizSink
                             ) { key, args ->
-                                if (key == "error_virtual_driver_missing") {
+                                if (key == "error_capture_failed") {
+                                    isStreaming = false
+                                    connectionStatus = Strings.get(key, *args)
+                                    NetworkHandler_v1.requestStopCurrentStream()
+                                } else if (key == "error_virtual_driver_missing") {
                                     isStreaming = false
                                     virtualDriverStatus = NetworkHandler_v1.checkVirtualDriverStatus(cliArgs.useNativeEngine)
                                     connectionStatus = Strings.get("status_inactive")
@@ -5579,7 +5587,11 @@ fun startGuiApplication(cliArgs: CliArgs) = application {
                                     snapcastConfig = appSettings.toSnapcastConfig(),
                                     onAudioFrame = vizSink
                                 ) { key, args ->
-                                    if (key == "error_virtual_driver_missing") {
+                                    if (key == "error_capture_failed") {
+                                        isStreaming = false
+                                        connectionStatus = Strings.get(key, *args)
+                                        NetworkHandler_v1.requestStopCurrentStream()
+                                    } else if (key == "error_virtual_driver_missing") {
                                         isStreaming          = false
                                         virtualDriverStatus  = NetworkHandler_v1.checkVirtualDriverStatus(appSettings.useNativeEngine)
                                         connectionStatus     = Strings.get("status_inactive")

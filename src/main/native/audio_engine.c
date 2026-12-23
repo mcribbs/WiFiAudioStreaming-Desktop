@@ -181,6 +181,40 @@ static void mic_mix_into(int16_t *out, int num_shorts) {
 #include <functiondiscoverykeys_devpkey.h>
 #include <stdarg.h>
 
+/* As in upstream 4a9eb28, MinGW lacks a linkable copy of this key. */
+static const PROPERTYKEY PKEY_Device_FriendlyName_local =
+    {{0xA45C254E,0xDF1C,0x4EFD,{0x80,0x20,0x67,0xD1,0x46,0xA8,0x50,0xE0}}, 14};
+
+/* Older MinGW headers omit the Windows 8 power subscription declarations. */
+#ifdef __MINGW32__
+typedef struct {
+    ULONG (CALLBACK *Callback)(PVOID, ULONG, PVOID);
+    PVOID Context;
+} AE_POWER_SUBSCRIPTION;
+DWORD WINAPI PowerRegisterSuspendResumeNotification(DWORD, HANDLE, HANDLE *);
+DWORD WINAPI PowerUnregisterSuspendResumeNotification(HANDLE);
+#ifndef DEVICE_NOTIFY_CALLBACK
+#define DEVICE_NOTIFY_CALLBACK 2
+#endif
+#else
+#include <powrprof.h>
+typedef DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS AE_POWER_SUBSCRIPTION;
+#endif
+
+static HANDLE g_power_handle;
+static volatile LONG g_resumed;
+static LPWSTR g_default_id;
+static ULONGLONG g_next_check;
+
+/* No COM, JNI or teardown on the system callback thread. Automatic resume
+ * precedes the optional user-present notification. Only consume the former. */
+static ULONG CALLBACK capture_power_event(PVOID context, ULONG event, PVOID setting) {
+    (void)context; (void)setting;
+    if (event == PBT_APMRESUMEAUTOMATIC) InterlockedExchange(&g_resumed, 1);
+    return ERROR_SUCCESS;
+}
+static AE_POWER_SUBSCRIPTION g_subscription = {capture_power_event, NULL};
+
 static const CLSID CLSID_MMDeviceEnumerator_local =
     {0xBCDE0395,0xE52F,0x467C,{0x8E,0x3D,0xC4,0x57,0x92,0x91,0x69,0x2E}};
 static const IID IID_IMMDeviceEnumerator_local =
@@ -205,10 +239,7 @@ static int                   g_src_channels  = 2;
 static int                   g_src_rate      = 48000;
 static int                   g_src_bps       = 16;
 
-static volatile int          g_stopping      = 0;
-static volatile int          g_reading       = 0;
 
-static float                 g_resample_phase[8] = {0};
 static int16_t               g_prev_sample[8] = {0};
 static double                g_resample_pos  = 0.0;
 
@@ -280,6 +311,7 @@ static IMMDevice *pick_best_render_device(IMMDeviceEnumerator *enumerator) {
 
     wchar_t *default_id = NULL;
     if (default_dev) IMMDevice_GetId(default_dev, &default_id);
+    if (default_id) g_default_id = _wcsdup(default_id);
 
     IMMDeviceCollection *collection = NULL;
     HRESULT hr = IMMDeviceEnumerator_EnumAudioEndpoints(
@@ -304,7 +336,7 @@ static IMMDevice *pick_best_render_device(IMMDeviceEnumerator *enumerator) {
         const wchar_t *name = NULL;
 
         if (SUCCEEDED(IMMDevice_OpenPropertyStore(dev, STGM_READ, &props)) && props) {
-            if (SUCCEEDED(IPropertyStore_GetValue(props, &PKEY_Device_FriendlyName, &pv))
+            if (SUCCEEDED(IPropertyStore_GetValue(props, &PKEY_Device_FriendlyName_local, &pv))
                 && pv.vt == VT_LPWSTR) {
                 name = pv.pwszVal;
             }
@@ -456,30 +488,36 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
 }
 
 static jboolean wasapi_start(int sample_rate, int channels) {
-    if (g_initialized) {
-        wasapi_stop();
-    }
+    if (g_initialized) { set_error("Loopback already open"); return JNI_FALSE; }
 
-    g_stopping = 0;
     HRESULT hr;
 
     hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return JNI_FALSE;
+    if (FAILED(hr)) { set_error("Capture CoInitializeEx: 0x%08lX", hr); return JNI_FALSE; }
+
+    InterlockedExchange(&g_resumed, 0);
+    DWORD status = PowerRegisterSuspendResumeNotification(
+        DEVICE_NOTIFY_CALLBACK, &g_subscription, &g_power_handle);
+    if (status != ERROR_SUCCESS) {
+        g_power_handle = NULL;
+        set_error("Cannot subscribe to Windows resume: %lu", status);
+        goto fail;
+    }
 
     hr = CoCreateInstance(&CLSID_MMDeviceEnumerator_local, NULL, CLSCTX_ALL,
                           &IID_IMMDeviceEnumerator_local, (void **)&g_enumerator);
-    if (FAILED(hr)) { set_error("CoCreateInstance enumerator failed: 0x%08lX", hr); return JNI_FALSE; }
+    if (FAILED(hr)) { set_error("CoCreateInstance enumerator failed: 0x%08lX", hr); goto fail; }
 
     g_device = pick_best_render_device(g_enumerator);
-    if (!g_device) { set_error("No render device found"); return JNI_FALSE; }
+    if (!g_device) { set_error("No render device found"); goto fail; }
 
     if (g_mute_render) mute_render_endpoint(g_device);
 
     hr = IMMDevice_Activate(g_device, &IID_IAudioClient_local, CLSCTX_ALL, NULL, (void **)&g_audio_client);
-    if (FAILED(hr)) { set_error("IMMDevice_Activate failed: 0x%08lX", hr); return JNI_FALSE; }
+    if (FAILED(hr)) { set_error("IMMDevice_Activate failed: 0x%08lX", hr); goto fail; }
 
     hr = IAudioClient_GetMixFormat(g_audio_client, &g_mix_format);
-    if (FAILED(hr)) { set_error("GetMixFormat failed: 0x%08lX", hr); return JNI_FALSE; }
+    if (FAILED(hr)) { set_error("GetMixFormat failed: 0x%08lX", hr); goto fail; }
 
     if (g_mix_format->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
         WAVEFORMATEXTENSIBLE *ext = (WAVEFORMATEXTENSIBLE *)g_mix_format;
@@ -497,13 +535,13 @@ static jboolean wasapi_start(int sample_rate, int channels) {
 
     hr = IAudioClient_Initialize(g_audio_client, AUDCLNT_SHAREMODE_SHARED,
                                  AUDCLNT_STREAMFLAGS_LOOPBACK, 2000000, 0, g_mix_format, NULL);
-    if (FAILED(hr)) { set_error("IAudioClient_Initialize failed: 0x%08lX", hr); return JNI_FALSE; }
+    if (FAILED(hr)) { set_error("IAudioClient_Initialize failed: 0x%08lX", hr); goto fail; }
 
     hr = IAudioClient_GetService(g_audio_client, &IID_IAudioCaptureClient_local, (void **)&g_capture_client);
-    if (FAILED(hr)) { set_error("GetService CaptureClient failed: 0x%08lX", hr); return JNI_FALSE; }
+    if (FAILED(hr)) { set_error("GetService CaptureClient failed: 0x%08lX", hr); goto fail; }
 
     hr = IAudioClient_Start(g_audio_client);
-    if (FAILED(hr)) { set_error("IAudioClient_Start failed: 0x%08lX", hr); return JNI_FALSE; }
+    if (FAILED(hr)) { set_error("IAudioClient_Start failed: 0x%08lX", hr); goto fail; }
 
     g_channels_req = channels;
     g_rate_req     = sample_rate;
@@ -515,8 +553,18 @@ static jboolean wasapi_start(int sample_rate, int channels) {
     g_frames_delivered = 0;
     g_frames_dropped = 0;
 
+    LPWSTR selected = NULL;
+    IMMDevice_GetId(g_device, &selected);
+    fprintf(stderr, "[WASAPI] opened selected=%ls default=%ls rate=%d resume=armed\n",
+            selected ? selected : L"?", g_default_id ? g_default_id : L"none", g_src_rate);
+    CoTaskMemFree(selected);
+    g_next_check = GetTickCount64() + 2000;
     g_initialized = 1;
     return JNI_TRUE;
+
+fail:
+    wasapi_stop();
+    return JNI_FALSE;
 }
 
 static int16_t fetch_frame_ch(BYTE *pData, UINT32 frame_idx, int ch, DWORD flags) {
@@ -543,26 +591,48 @@ static int16_t fetch_frame_ch(BYTE *pData, UINT32 frame_idx, int ch, DWORD flags
     return 0;
 }
 
-static jint wasapi_read(int16_t *out, int num_stereo_samples) {
-    g_reading = 1;
-#if defined(_MSC_VER)
-    MemoryBarrier();
-#else
-    __sync_synchronize();
-#endif
-    if (!g_initialized || g_stopping || !g_capture_client) {
-        g_reading = 0;
-        return 0;
+/* A fallback endpoint can open before the normal output returns after wake.
+ * Compare defaults, not selected vs default (virtual outputs may be skipped). */
+static int capture_changed(void) {
+    if (InterlockedExchange(&g_resumed, 0)) {
+        set_error("Windows automatic resume");
+        return 1;
     }
+    ULONGLONG now = GetTickCount64();
+    if (now < g_next_check) return 0;
+    g_next_check = now + 2000;
+    DWORD state = 0;
+    HRESULT hr = IMMDevice_GetState(g_device, &state);
+    if (FAILED(hr) || !(state & DEVICE_STATE_ACTIVE)) {
+        set_error("Render endpoint inactive: 0x%08lX state=%lu", hr, state);
+        return 1;
+    }
+    IMMDevice *device = NULL;
+    LPWSTR id = NULL;
+    hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(g_enumerator, eRender, eConsole, &device);
+    if (SUCCEEDED(hr) && device) {
+        IMMDevice_GetId(device, &id);
+        IMMDevice_Release(device);
+    }
+    int changed = id && (!g_default_id || wcscmp(id, g_default_id) != 0);
+    CoTaskMemFree(id);
+    if (changed) set_error("Default render endpoint changed");
+    return changed;
+}
 
+static jint wasapi_read(int16_t *out, int num_stereo_samples) {
+    if (!g_initialized || !g_capture_client) {
+        set_error("Loopback session is closed");
+        return -1;
+    }
+    if (capture_changed()) return -1;
     HRESULT hr;
     int written = 0;
     int tgt_ch = g_channels_req;
     double ratio = (double)g_src_rate / (double)g_rate_req;
     int need_resample = (g_src_rate != g_rate_req);
 
-    int wait_count = 0;
-    const int max_wait_ms = g_mic_enabled ? 20 : 2000;
+    const ULONGLONG deadline = GetTickCount64() + (g_mic_enabled ? 20 : 100);
 
     if (g_pending_len > 0 && num_stereo_samples > 0) {
         int take = (g_pending_len < num_stereo_samples) ? g_pending_len : num_stereo_samples;
@@ -576,25 +646,24 @@ static jint wasapi_read(int16_t *out, int num_stereo_samples) {
         g_pending_len = rem;
     }
 
-    while (written < num_stereo_samples && !g_stopping) {
+    while (written < num_stereo_samples) {
         UINT32 packet_size = 0;
         hr = IAudioCaptureClient_GetNextPacketSize(g_capture_client, &packet_size);
-        if (FAILED(hr)) break;
+        if (FAILED(hr)) { set_error("GetNextPacketSize: 0x%08lX", hr); return -1; }
 
         if (packet_size == 0) {
-            if (wait_count >= max_wait_ms) break;
+            if (GetTickCount64() >= deadline) break;
             Sleep(1);
-            wait_count++;
             continue;
         }
-        wait_count = 0;
 
         BYTE  *pData       = NULL;
         UINT32 frames_available = 0;
         DWORD  flags       = 0;
 
         hr = IAudioCaptureClient_GetBuffer(g_capture_client, &pData, &frames_available, &flags, NULL, NULL);
-        if (FAILED(hr)) break;
+        if (FAILED(hr)) { set_error("GetBuffer: 0x%08lX", hr); return -1; }
+        if (hr == AUDCLNT_S_BUFFER_EMPTY) break;
 
         if (!need_resample) {
             UINT32 f;
@@ -629,7 +698,8 @@ static jint wasapi_read(int16_t *out, int num_stereo_samples) {
                 int16_t *new_buf = (int16_t *)realloc(g_src_accum, (size_t)new_cap * 2 * sizeof(int16_t));
                 if (!new_buf) {
                     IAudioCaptureClient_ReleaseBuffer(g_capture_client, frames_available);
-                    break;
+                    set_error("Cannot grow loopback resampler buffer");
+                    return -1;
                 }
                 g_src_accum = new_buf;
                 g_src_accum_cap = new_cap;
@@ -681,7 +751,8 @@ static jint wasapi_read(int16_t *out, int num_stereo_samples) {
         }
 
         g_frames_captured += (long long)frames_available;
-        IAudioCaptureClient_ReleaseBuffer(g_capture_client, frames_available);
+        hr = IAudioCaptureClient_ReleaseBuffer(g_capture_client, frames_available);
+        if (FAILED(hr)) { set_error("ReleaseBuffer: 0x%08lX", hr); return -1; }
     }
 
     g_frames_delivered += (long long)written;
@@ -692,20 +763,20 @@ static jint wasapi_read(int16_t *out, int num_stereo_samples) {
                g_frames_captured, g_frames_delivered, g_pending_len, g_frames_dropped);
     }
 
-    g_reading = 0;
     return (jint)written;
 }
 
 static void wasapi_stop(void) {
-    if (!g_initialized) return;
-
-    g_stopping = 1;
-    while (g_reading) { Sleep(1); }
-
+    /* Called once per successful CoInitializeEx, including partial opens.
+     * WindowsCapture serializes all operations on the same MTA thread. */
+    if (g_power_handle) {
+        PowerUnregisterSuspendResumeNotification(g_power_handle);
+        g_power_handle = NULL;
+    }
+    free(g_default_id);
+    g_default_id = NULL;
+    if (g_initialized) IAudioClient_Stop(g_audio_client);
     g_initialized = 0;
-    if (g_audio_client)   IAudioClient_Stop(g_audio_client);
-    while (g_reading) { Sleep(1); }
-
     if (g_pending)   { free(g_pending);   g_pending = NULL;   g_pending_cap = 0;   g_pending_len = 0; }
     if (g_src_accum) { free(g_src_accum); g_src_accum = NULL; g_src_accum_cap = 0; g_src_accum_len = 0; }
 
@@ -717,8 +788,6 @@ static void wasapi_stop(void) {
     if (g_device)         { IUnknown_Release((IUnknown *)g_device); g_device = NULL; }
     if (g_enumerator)     { IUnknown_Release((IUnknown *)g_enumerator); g_enumerator = NULL; }
     CoUninitialize();
-
-    g_stopping = 0;
 }
 
 #ifndef AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
@@ -821,7 +890,7 @@ static IMMDevice *wasapi_sink_find_device(IMMDeviceEnumerator *enumerator, const
         const wchar_t *fname = NULL;
 
         if (SUCCEEDED(IMMDevice_OpenPropertyStore(dev, STGM_READ, &props)) && props) {
-            if (SUCCEEDED(IPropertyStore_GetValue(props, &PKEY_Device_FriendlyName, &pv)) && pv.vt == VT_LPWSTR) {
+            if (SUCCEEDED(IPropertyStore_GetValue(props, &PKEY_Device_FriendlyName_local, &pv)) && pv.vt == VT_LPWSTR) {
                 fname = pv.pwszVal;
             }
         }
@@ -966,7 +1035,7 @@ static jboolean wasapi_sink_open(const wchar_t *device_hint, int sample_rate, in
         IPropertyStore *props = NULL;
         PROPVARIANT pv; PropVariantInit(&pv);
         if (SUCCEEDED(IMMDevice_OpenPropertyStore(g_ws.device, STGM_READ, &props)) && props) {
-            if (SUCCEEDED(IPropertyStore_GetValue(props, &PKEY_Device_FriendlyName, &pv)) && pv.vt == VT_LPWSTR) {
+            if (SUCCEEDED(IPropertyStore_GetValue(props, &PKEY_Device_FriendlyName_local, &pv)) && pv.vt == VT_LPWSTR) {
                 WideCharToMultiByte(CP_UTF8, 0, pv.pwszVal, -1, g_ws.device_name, sizeof(g_ws.device_name), NULL, NULL);
             }
             PropVariantClear(&pv);
@@ -1613,7 +1682,8 @@ Java_AudioEngine_nativeRead(JNIEnv *env, jobject thiz,
     int stereo_frames = (int)num_samples / 2;
 
 #if defined(_WIN32)
-    result = wasapi_read((int16_t *)buf, stereo_frames) * 2;
+    jint frames_read = wasapi_read((int16_t *)buf, stereo_frames);
+    result = frames_read < 0 ? -1 : frames_read * 2;
 #elif defined(__linux__)
     {
         int ch = (g_channels_req > 0) ? g_channels_req : 2;
@@ -1667,7 +1737,7 @@ Java_AudioEngine_nativeStop(JNIEnv *env, jobject thiz) {
 (void)env; (void)thiz;
 
 #if defined(_WIN32)
-wasapi_stop();
+if (g_initialized) wasapi_stop();
 #elif defined(__linux__)
 pulse_stop();
 #elif defined(__APPLE__)
